@@ -1,0 +1,147 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Mes réseaux</title>
+<meta name="claude:search" content="Un bandeau animé de réseaux sociaux sur fond transparent : YouTube, TikTok et Instagram à tour de rôle. Une icône roule par-dessus le nom d'utilisateur et passe de l'autre côté.">
+<style>
+:root{box-sizing:border-box;--texte:#17162b;--halo:#fff;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--texte:#fff;--halo:#000}}
+:root[data-theme="dark"]{--texte:#fff;--halo:#000}
+html,body{height:100%;margin:0;background:transparent}
+body{display:grid;place-items:center;overflow:hidden;font:700 44px system-ui,sans-serif;color:var(--texte);text-shadow:0 0 6px var(--halo)}
+#scene{position:relative;height:90px;white-space:nowrap;flex:none}
+.txt{position:absolute;top:0;line-height:90px}
+#logo{position:absolute;left:0;top:0;width:90px;height:90px;display:grid;place-items:center;border-radius:50%;color:#fff;text-shadow:none}
+#logo img,#logo canvas{width:100%;height:100%;object-fit:contain}
+</style>
+</head>
+<body>
+<div id="scene"><span class="txt" id="avant"></span><span class="txt" id="apres"></span><div id="logo"></div></div>
+<script>
+const reseaux = [
+  {nom:"YouTube", pseudo:"Wezayu", couleur:"#ff0000", icone:"https://upload.wikimedia.org/wikipedia/commons/e/ef/Youtube_logo.png?utm_source=fr.wikipedia.org&utm_campaign=index&utm_content=original", secours:"youtube.png"},
+  {nom:"TikTok", pseudo:"WezaySurTiktok", couleur:"#fe2c55", icone:"https://scontent.flgg1-1.fna.fbcdn.net/v/t39.30808-1/981467831_1210171084883327_2677893158473927536_n.avif?stp=dst-jpg_tt6&cstp=mx750x750&ctp=s200x200&_nc_cat=101&_nc_map=urlgen_bucketless&ccb=1-7&_nc_sid=f907e8&_nc_ohc=9jk2hKz-KVcQ7kNvwGPdM0d&_nc_oc=AdoFirRxmNQ-tj4IUDiZF9I2-DfAL8zF4Ron6UxgC-KzQw90zsqEyfU8KWkuoyjXgz8tofdFV5pyBrMJc_qFj0KB&_nc_zt=24&_nc_ht=scontent.flgg1-1.fna&_nc_gid=9xxAdkJKeSSW-cLHmmzgpQ&_nc_ss=7b389&oh=00_AQXVMalr0vlWQXfZL2261c-l5Ir9YE17toPUkP9bHXvN4Q&oe=6B33B2B2", secours:"tiktok.png"},
+  {nom:"Instagram", pseudo:"Wezay.p", couleur:"#c13584", icone:"https://upload.wikimedia.org/wikipedia/commons/9/95/Instagram_logo_2022.svg", secours:"instagram.png"},
+  {nom:"Discord", pseudo:".gg/TGUhwpw7A3", couleur:"#5865F2", icone: "https://cdn.prod.website-files.com/5f9072399b2640f14d6a2bf4/67f43e59fa443b2b48739067_Discord%20Author%20Icon.png", secours:"discord.png"}
+].filter(r => r.pseudo);
+
+const $ = id => document.getElementById(id);
+const scene = $("scene"), logo = $("logo"), avant = $("avant"), apres = $("apres");
+const T = 90, E = 18;
+const PAUSE = 15, ROULE = 1.5;
+let i = 0, debut = null, montre = null, W = 0;
+
+function sansFond(img) {
+  const k = 300 / Math.max(img.naturalWidth || 300, img.naturalHeight || 300);
+  const w = Math.round((img.naturalWidth || 300) * k), h = Math.round((img.naturalHeight || 300) * k);
+  const toile = document.createElement("canvas"); toile.width = w; toile.height = h;
+  const g = toile.getContext("2d"); g.drawImage(img, 0, 0, w, h);
+  const donnees = g.getImageData(0, 0, w, h), d = donnees.data;
+  const fond = [d[0], d[1], d[2]];
+  if (d[3] < 250) return toile;
+  const vu = new Uint8Array(w * h), pile = [];
+  for (let x = 0; x < w; x++) pile.push(x, (h - 1) * w + x);
+  for (let y = 0; y < h; y++) pile.push(y * w, y * w + w - 1);
+  while (pile.length) {
+    const n = pile.pop();
+    if (vu[n]) continue;
+    vu[n] = 1;
+    const j = n * 4;
+    if (Math.abs(d[j] - fond[0]) + Math.abs(d[j+1] - fond[1]) + Math.abs(d[j+2] - fond[2]) > 60) continue;
+    d[j+3] = 0;
+    if (n % w > 0) pile.push(n - 1);
+    if (n % w < w - 1) pile.push(n + 1);
+    if (n >= w) pile.push(n - w);
+    if (n < w * (h - 1)) pile.push(n + w);
+  }
+  g.putImageData(donnees, 0, 0);
+  return toile;
+}
+
+for (const r of reseaux) {
+  const essais = [[r.icone, true], [r.icone, false], [r.secours, false]];
+  const essayer = () => {
+    const essai = essais.shift();
+    if (!essai) return;
+    const img = new Image(); img.alt = r.nom;
+    img.referrerPolicy = "no-referrer";
+    if (essai[1]) img.crossOrigin = "anonymous";
+    img.onload = () => {
+      try { r.img = sansFond(img); } catch (e) { r.img = img; } // retrait refusé
+      montre = null;
+    };
+    img.onerror = essayer;
+    img.src = essai[0];
+  };
+  essayer();
+}
+
+function habiller(r) {
+  if (montre === r) return;
+  montre = r;
+  logo.textContent = r.img ? "" : r.nom[0];
+  logo.style.background = r.img ? "none" : r.couleur;
+  if (r.img) logo.append(r.img);
+}
+
+function ecrire(zone, texte) {
+  zone.textContent = "";
+  return [...texte].map(c => {
+    const lettre = document.createElement("span");
+    lettre.textContent = c;
+    lettre.style.display = "inline-block";
+    zone.append(lettre);
+    return lettre;
+  });
+}
+
+let anciennes = [], nouvelles = [], pret = -1;
+
+function mesurer() {
+  const l = Math.max(...reseaux.map(r => { ecrire(avant, r.pseudo); return avant.offsetWidth; }));
+  W = T + E + l;
+  pret = -1;
+  scene.style.width = W + "px";
+  scene.style.transform = "scale(" + Math.min(1, (innerWidth - 24) / (W + 2 * T)) + ")";
+}
+
+const doux = v => { const p = Math.min(1, Math.max(0, v)); return p * p * (3 - 2 * p); };
+
+function image(t) {
+  if (debut === null) debut = t;
+  let s = (t - debut) / 1000;
+  if (s >= PAUSE + 2 * ROULE) { i = (i + 1) % reseaux.length; debut = t; s = 0; }
+  const ancien = reseaux[i], suivant = reseaux[(i + 1) % reseaux.length];
+  if (pret !== i) {
+    pret = i;
+    anciennes = ecrire(avant, ancien.pseudo);
+    nouvelles = ecrire(apres, suivant.pseudo);
+  }
+  const oa = (W - T - E - avant.offsetWidth) / 2, ob = (W - T - E - apres.offsetWidth) / 2;
+  avant.style.left = oa + T + E + "px";
+  apres.style.left = ob + T + E + "px";
+
+  const aller = doux((s - PAUSE) / ROULE), retour = doux((s - PAUSE - ROULE) / ROULE);
+  const enRetour = s >= PAUSE + ROULE;
+  const x = enRetour ? W + (ob - W) * retour : oa + (W - oa) * aller;
+  const centre = x + T / 2;
+
+  for (const l of anciennes) {
+    const milieu = avant.offsetLeft + l.offsetLeft + l.offsetWidth / 2;
+    l.style.visibility = !enRetour && (aller === 0 || milieu > centre) ? "visible" : "hidden";
+  }
+  for (const l of nouvelles) {
+    const milieu = apres.offsetLeft + l.offsetLeft + l.offsetWidth / 2;
+    l.style.visibility = enRetour && milieu > centre ? "visible" : "hidden";
+  }
+
+  habiller(enRetour ? suivant : ancien);
+  logo.style.transform = "translateX(" + x + "px) rotate(" + (enRetour ? -retour : aller) * 360 + "deg)";
+  requestAnimationFrame(image);
+}
+if (reseaux.length) { mesurer(); addEventListener("resize", mesurer); requestAnimationFrame(image); }
+</script>
+</body>
+</html>
