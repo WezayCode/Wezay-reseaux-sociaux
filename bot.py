@@ -202,6 +202,7 @@ def open_db() -> sqlite3.Connection:
     conn = sqlite3.connect(DB_FILE)
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA synchronous=NORMAL")
+    conn.execute("PRAGMA wal_autocheckpoint=0")
     conn.executescript("""
         CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
         CREATE TABLE IF NOT EXISTS guilds (guild_id INTEGER PRIMARY KEY, conf TEXT NOT NULL);
@@ -233,6 +234,12 @@ def commit_db():
         db.commit()
     except sqlite3.Error as exc:
         log(f"⚠️ Sauvegarde de la base impossible : {exc}")
+def checkpoint_db():
+    conn = sqlite3.connect(DB_FILE)
+    try:
+        conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+    finally:
+        conn.close()
 def _conf_value_ok(default, value) -> bool:
     if isinstance(default, str):
         return isinstance(value, str)
@@ -443,12 +450,19 @@ async def save_xp_loop():
                 d.pop(k, None)
     except Exception as exc:
         log(f"⚠️ Erreur dans la boucle de sauvegarde : {type(exc).__name__}: {exc}")
+@tasks.loop(seconds=30)
+async def checkpoint_loop():
+    try:
+        await asyncio.to_thread(checkpoint_db)
+    except sqlite3.Error as exc:
+        log(f"⚠️ Écriture de la base sur le disque impossible : {exc}")
 @tasks.loop(seconds=60)
 async def voice_tick_loop():
     try:
         now = time.time()
         for guild in list(bot.guilds):
             sync_voice(guild, now)
+            await asyncio.sleep(0)
         for guild_id, user_id in list(voice_sessions):
             guild = bot.get_guild(guild_id)
             member = guild.get_member(user_id) if guild else None
@@ -462,6 +476,9 @@ async def _before_voice_tick_loop():
 
 
 WELCOME_BACKGROUND_FILE = Path("fond_bienvenue.jpg")
+GUILD_BACKGROUND_DIR = Path(DB_FILE).parent / "fonds"
+BACKGROUND_MAX_BYTES = 10 * 1024 * 1024
+BACKGROUND_MAX_PIXELS = 40_000_000
 CARD_SIZE = (1920, 1080)
 FONT_CANDIDATES = [
     "fonts/font.ttf",
@@ -549,15 +566,21 @@ def fit_font(draw: ImageDraw.ImageDraw, text: str, max_size: int, max_width: int
         size -= 2
     return get_font(14)
 
-_bg_cache = None
-_bg_lock = threading.Lock()
-def _build_background():
-    if WELCOME_BACKGROUND_FILE.exists():
-        try:
-            background = Image.open(WELCOME_BACKGROUND_FILE).convert("RGB")
-            return ImageOps.fit(background, CARD_SIZE, method=Image.Resampling.LANCZOS)
-        except (OSError, ValueError) as exc:
-            log(f"⚠️ Impossible de lire {WELCOME_BACKGROUND_FILE} : {exc}")
+def guild_background_file(guild_id: int) -> Path:
+    return GUILD_BACKGROUND_DIR / f"{guild_id}.jpg"
+
+def save_guild_background(guild_id: int, data: bytes):
+    image = Image.open(io.BytesIO(data))
+    if image.width * image.height > BACKGROUND_MAX_PIXELS:
+        raise ValueError("image trop grande")
+    image = ImageOps.fit(image.convert("RGB"), CARD_SIZE, method=Image.Resampling.LANCZOS)
+    GUILD_BACKGROUND_DIR.mkdir(parents=True, exist_ok=True)
+    target = guild_background_file(guild_id)
+    temp = target.with_suffix(".tmp")
+    image.save(temp, format="JPEG", quality=92)
+    temp.replace(target)
+
+def _default_background():
     width, height = CARD_SIZE
     background = Image.new("RGB", CARD_SIZE)
     draw = ImageDraw.Draw(background)
@@ -568,24 +591,44 @@ def _build_background():
         color = tuple(int(top[i] * (1 - t) + bottom[i] * t) for i in range(3))
         draw.line((0, y, width, y), fill=color)
     return background
-def load_card_background():
-    global _bg_cache
-    with _bg_lock:
-        if _bg_cache is None:
-            _bg_cache = _build_background()
-        return _bg_cache.copy()
-def make_card(server_name: str, pseudo: str, avatar_bytes, subtitle: str,
-              color_top=(88, 101, 242), color_bottom=(30, 31, 60)) -> io.BytesIO:
+
+@lru_cache(maxsize=8)
+def _prepared_background(path, version):
+    background = None
+    if path is not None:
+        try:
+            with Image.open(path) as source:
+                background = ImageOps.fit(source.convert("RGB"), CARD_SIZE, method=Image.Resampling.LANCZOS)
+        except (OSError, ValueError) as exc:
+            log(f"⚠️ Impossible de lire {path} : {exc}")
+    if background is None:
+        background = _default_background()
     width, height = CARD_SIZE
-    server_name = clean_text(server_name, "le serveur")
-    pseudo = clean_text(pseudo, "Membre")
-    img = load_card_background().convert("RGBA")
     overlay = Image.new("RGBA", CARD_SIZE, (0, 0, 0, 0))
     overlay_draw = ImageDraw.Draw(overlay)
     for y in range(height):
         alpha = int(28 + 35 * (y / height))
         overlay_draw.line((0, y, width, y), fill=(8, 8, 12, alpha))
-    img = Image.alpha_composite(img, overlay)
+    return Image.alpha_composite(background.convert("RGBA"), overlay)
+
+_bg_lock = threading.Lock()
+def load_card_background(guild_id: int):
+    path = version = None
+    for candidate in (guild_background_file(guild_id), WELCOME_BACKGROUND_FILE):
+        try:
+            version = candidate.stat().st_mtime_ns
+        except OSError:
+            continue
+        path = candidate
+        break
+    with _bg_lock:
+        return _prepared_background(path, version).copy()
+def make_card(guild_id: int, server_name: str, pseudo: str, avatar_bytes, subtitle: str,
+              color_top=(88, 101, 242), color_bottom=(30, 31, 60)) -> io.BytesIO:
+    width, height = CARD_SIZE
+    server_name = clean_text(server_name, "le serveur")
+    pseudo = clean_text(pseudo, "Membre")
+    img = load_card_background(guild_id)
     draw = ImageDraw.Draw(img)
     title = (
         f"Bienvenue sur {server_name}"
@@ -639,7 +682,7 @@ def make_card(server_name: str, pseudo: str, avatar_bytes, subtitle: str,
         outline=(255, 255, 255, 90), width=3
     )
     buf = io.BytesIO()
-    img.convert("RGB").save(buf, format="PNG", compress_level=4)
+    img.convert("RGB").save(buf, format="JPEG", quality=90)
     buf.seek(0)
     return buf
 def card_texts(guild: discord.Guild, member, kind: str):
@@ -661,8 +704,8 @@ async def render_card(guild: discord.Guild, member, subtitle: str, colors: dict)
     pseudo = safe_pseudo(member)
     if _card_sem is not None:
         async with _card_sem:
-            return await asyncio.to_thread(make_card, guild.name, pseudo, avatar_bytes, subtitle, **colors)
-    return await asyncio.to_thread(make_card, guild.name, pseudo, avatar_bytes, subtitle, **colors)
+            return await asyncio.to_thread(make_card, guild.id, guild.name, pseudo, avatar_bytes, subtitle, **colors)
+    return await asyncio.to_thread(make_card, guild.id, guild.name, pseudo, avatar_bytes, subtitle, **colors)
 async def send_card(guild: discord.Guild, channel_id, member: discord.abc.User, kind: str):
     if not channel_id:
         log(f"Carte {kind} ignorée : aucun salon configuré pour {guild.name}.")
@@ -680,7 +723,7 @@ async def send_card(guild: discord.Guild, channel_id, member: discord.abc.User, 
     try:
         subtitle, texte, colors = card_texts(guild, member, kind)
         buf = await render_card(guild, member, subtitle, colors)
-        await channel.send(texte, file=discord.File(buf, filename=f"{kind}.png"),
+        await channel.send(texte, file=discord.File(buf, filename=f"{kind}.jpg"),
                            allowed_mentions=mentions(member))
         log(f"Carte {kind} envoyée dans #{getattr(channel, 'name', channel_id)} pour {member}.")
     except Exception as exc:
@@ -720,7 +763,7 @@ class GuardedTree(app_commands.CommandTree):
         if guild is None:
             return True
         name = (interaction.data or {}).get("name", "")
-        if name == "config":
+        if name in ("config", "fond_bienvenue"):
             return True
         conf = guild_conf(guild.id)
         channel = interaction.channel
@@ -757,6 +800,8 @@ class Bot(commands.AutoShardedBot):
             retry_pending_unbans.start()
         if not update_stats_loop.is_running():
             update_stats_loop.start()
+        if not checkpoint_loop.is_running():
+            checkpoint_loop.start()
         if not voice_tick_loop.is_running():
             voice_tick_loop.start()
         if not presence_loop.is_running():
@@ -778,7 +823,7 @@ class Bot(commands.AutoShardedBot):
             log(f"⚠️ Synchronisation des commandes impossible : {exc}")
     async def close(self):
         try:
-            for loop in (save_xp_loop, retry_pending_unbans, update_stats_loop, voice_tick_loop, presence_loop):
+            for loop in (save_xp_loop, retry_pending_unbans, update_stats_loop, voice_tick_loop, presence_loop, checkpoint_loop):
                 if loop.is_running():
                     loop.cancel()
             for guild in list(self.guilds):
@@ -1077,8 +1122,9 @@ async def on_ready():
     log(f"✅ Connecté en tant que {bot.user} ({bot.user.id})")
     now = time.time()
     _last_activity = now
-    for guild in bot.guilds:
+    for guild in list(bot.guilds):
         sync_voice(guild, now)
+        await asyncio.sleep(0)
     await refresh_presence(force=True)
     for guild in bot.guilds:
         try:
@@ -1439,13 +1485,23 @@ async def refresh_stats(guild: discord.Guild):
         name = stat_name(guild, key, template)
         if channel.name != name:
             await edit_stat_channel(channel, name)
-@tasks.loop(seconds=STATS_LOOP_SECONDS)
-async def update_stats_loop():
+_stats_running = set()
+async def _refresh_stats_task(guild: discord.Guild):
     try:
-        for guild in list(bot.guilds):
-            await refresh_stats(guild)
+        await refresh_stats(guild)
     except Exception as exc:
         log(f"⚠️ Erreur dans la boucle des statistiques : {type(exc).__name__}: {exc}")
+    finally:
+        _stats_running.discard(guild.id)
+@tasks.loop(seconds=STATS_LOOP_SECONDS)
+async def update_stats_loop():
+    for guild in list(bot.guilds):
+        if guild.id in _stats_running or not guild_conf(guild.id)["stats_channels"]:
+            continue
+        _stats_running.add(guild.id)
+        task = asyncio.create_task(_refresh_stats_task(guild))
+        _bg_tasks.add(task)
+        task.add_done_callback(_bg_tasks.discard)
 @update_stats_loop.before_loop
 async def _before_update_stats_loop():
     await bot.wait_until_ready()
@@ -2329,11 +2385,14 @@ async def sync_stay_all():
     if _stay_lock is None:
         _stay_lock = asyncio.Lock()
     async with _stay_lock:
-        for guild in list(bot.guilds):
-            try:
-                await sync_stay(guild)
-            except Exception as exc:
-                log(f"⚠️ Erreur vocal 24/7 : {type(exc).__name__}: {exc}")
+        limit = asyncio.Semaphore(5)
+        async def one(guild):
+            async with limit:
+                try:
+                    await sync_stay(guild)
+                except Exception as exc:
+                    log(f"⚠️ Erreur vocal 24/7 : {type(exc).__name__}: {exc}")
+        await asyncio.gather(*(one(guild) for guild in list(bot.guilds)))
 
 async def sync_stay(guild: discord.Guild):
     conf = guild_conf(guild.id)
@@ -2535,6 +2594,10 @@ def panel_embed(guild: discord.Guild, section: str, confirm=None, social=None) -
                               f"**Texte :** {'personnalisé' if c['rules'] else 'par défaut'}")
         if section == "arrivee":
             e.description += f"\n**Rôle d'arrivée (facultatif) :** {role_txt(c['role_arrivee_id'])}"
+        if section in ("arrivee", "depart"):
+            custom = guild_background_file(guild.id).exists()
+            e.description += (f"\n**Image de fond :** {'personnalisée' if custom else 'par défaut'} "
+                              "(commande `/fond_bienvenue`)")
     elif section == "rankup":
         e.title = "🏅 Rangs automatiques"
         e.description = (
@@ -3062,7 +3125,7 @@ class ConfigView(SafeView):
             log(f"ERREUR aperçu carte : {type(exc).__name__}: {exc}")
             return await interaction.followup.send("❌ Impossible de générer l'aperçu (voir la console).",
                                                    ephemeral=True)
-        await interaction.followup.send(file=discord.File(buf, filename="apercu.png"), ephemeral=True)
+        await interaction.followup.send(file=discord.File(buf, filename="apercu.jpg"), ephemeral=True)
     async def toggle_honeypot(self, interaction: discord.Interaction):
         conf = guild_conf(self.guild.id)
         if not conf["honeypot_channel"] and not conf["honeypot_enabled"]:
@@ -3360,6 +3423,7 @@ class ConfigView(SafeView):
             old = guild_conf(self.guild.id)
             write_conf(self.guild.id, {"pending_unbans": old["pending_unbans"],
                                        "tv_channels": old["tv_channels"]})
+            guild_background_file(self.guild.id).unlink(missing_ok=True)
             self.notice = "🗑️ Configuration réinitialisée."
         elif self.confirm == "xp":
             reset_xp(self.guild.id)
@@ -3378,6 +3442,32 @@ async def config_cmd(interaction: discord.Interaction):
     await interaction.response.send_message(
         embed=panel_embed(interaction.guild, "home"), view=view, ephemeral=True)
     await refresh_presence()
+
+
+@bot.tree.command(name="fond_bienvenue", description="Change l'image de fond des cartes d'arrivée et de départ")
+@app_commands.default_permissions(administrator=True)
+@app_commands.checks.has_permissions(administrator=True)
+@app_commands.guild_only()
+@app_commands.describe(image="Image PNG ou JPG, idéalement 1920x1080 (vide = fond par défaut)")
+async def fond_bienvenue(interaction: discord.Interaction, image: discord.Attachment = None):
+    await interaction.response.defer(ephemeral=True)
+    guild = interaction.guild
+    if image is None:
+        guild_background_file(guild.id).unlink(missing_ok=True)
+        return await interaction.followup.send("🗑️ Fond par défaut rétabli.", ephemeral=True)
+    if image.size > BACKGROUND_MAX_BYTES:
+        return await interaction.followup.send("❌ Image trop lourde (10 Mo maximum).", ephemeral=True)
+    try:
+        data = await image.read()
+        await asyncio.to_thread(save_guild_background, guild.id, data)
+    except Exception as exc:
+        log(f"⚠️ Image de fond refusée pour {guild.id} : {type(exc).__name__}: {exc}")
+        return await interaction.followup.send("❌ Impossible d'utiliser cette image (PNG ou JPG attendu).",
+                                               ephemeral=True)
+    subtitle, _, colors = card_texts(guild, interaction.user, "arrivee")
+    buf = await render_card(guild, interaction.user, subtitle, colors)
+    await interaction.followup.send("✅ Image de fond enregistrée pour ce serveur. Aperçu :",
+                                    file=discord.File(buf, filename="apercu.jpg"), ephemeral=True)
 
 
 def is_protected(member: discord.Member, conf: dict) -> bool:
@@ -3721,14 +3811,15 @@ async def ban(interaction: discord.Interaction, membre: discord.Member,
 @app_commands.checks.has_permissions(ban_members=True)
 @app_commands.guild_only()
 async def unban(interaction: discord.Interaction, user_id: str):
+    await interaction.response.defer()
     try:
         uid = int(user_id.strip())
         user = await bot.fetch_user(uid)
         await interaction.guild.unban(user)
     except (ValueError, discord.NotFound):
-        return await interaction.response.send_message("❌ Utilisateur introuvable ou non banni.", ephemeral=True)
+        return await interaction.followup.send("❌ Utilisateur introuvable ou non banni.")
     remove_pending_unban(interaction.guild_id, user.id)
-    await interaction.response.send_message(f"✅ {user} débanni.")
+    await interaction.followup.send(f"✅ {user} débanni.")
     await send_log(interaction.guild, log_embed(
         "✅ Unban", f"**Utilisateur :** {user} (`{user.id}`)\n**Modo :** {interaction.user.mention}", discord.Color.green()))
 @bot.tree.command(name="timeout", description="Met un membre en sourdine (0 minute = retirer la sourdine)")
@@ -4172,6 +4263,7 @@ def leaderboard_values(guild: discord.Guild, kind: str, period: str, viewer_id: 
 @app_commands.guild_only()
 async def rank(interaction: discord.Interaction, membre: discord.Member = None):
     membre = membre or interaction.user
+    await interaction.response.defer()
     sync_voice(interaction.guild)
     rec = member_row(interaction.guild_id, membre.id)
     total = rec["xp"]
@@ -4188,7 +4280,7 @@ async def rank(interaction: discord.Interaction, membre: discord.Member = None):
     e.add_field(name="💬 Messages", value=fmt_number(rec["messages"]))
     e.add_field(name="🔥 Série", value=fmt_value("serie", current_streak(rec)))
     e.add_field(name=f"Progression ({cur}/{need})", value="▰" * filled + "▱" * (10 - filled), inline=False)
-    await interaction.response.send_message(embed=e)
+    await interaction.followup.send(embed=e)
 
 @bot.tree.command(name="leaderboard", description="Classement du serveur en image")
 @app_commands.guild_only()
